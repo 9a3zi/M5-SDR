@@ -70,14 +70,12 @@ bool sdr_open(void)
     usbhost_begin();
     vTaskDelay(pdMS_TO_TICKS(1000)); /* let the host enumerate */
 
-    for (int attempt = 1;; attempt++) {
+    for (;;) {
         uint32_t count = rtlsdr_get_device_count();
         if (count > 0 && rtlsdr_open(&s_dev, 0) == 0 && s_dev) {
             s_tuner = tuner_name(rtlsdr_get_tuner_type(s_dev));
-            ESP_LOGI(TAG, "opened RTL-SDR — tuner: %s", s_tuner);
             return true;
         }
-        ESP_LOGI(TAG, "attempt %d: no RTL-SDR yet (count=%" PRIu32 ")", attempt, count);
         vTaskDelay(pdMS_TO_TICKS(1500));
     }
 }
@@ -141,7 +139,6 @@ bool sdr_stream_start(uint32_t center_freq, uint32_t sample_rate)
 
     s_sample_rate = sample_rate;
     s_center_freq = center_freq;
-    ESP_LOGI(TAG, "streaming: %.3f MHz @ %" PRIu32 " Hz", center_freq / 1e6, sample_rate);
 
     /* Pin to core 1 so the USB/IQ path doesn't contend with DSP+LVGL on core 0. */
     BaseType_t ok = xTaskCreatePinnedToCore(stream_task, "sdr_stream", 8192, NULL, 12, NULL, 1);
@@ -168,7 +165,6 @@ bool sdr_set_sample_rate(uint32_t hz)
         return false;
     }
     s_sample_rate = hz;
-    ESP_LOGI(TAG, "sample rate -> %" PRIu32 " Hz", hz);
     return true;
 }
 

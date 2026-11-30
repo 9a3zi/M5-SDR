@@ -21,6 +21,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "esp_random.h"
 #include "nvs.h"
 
@@ -50,7 +51,7 @@ typedef struct {
     uint32_t t;    /* unix seconds of the decode */
 } spot_t;
 
-static spot_t s_q[QUEUE_N];
+static spot_t *s_q;
 static int s_qh, s_qn;
 static SemaphoreHandle_t s_mu;
 
@@ -153,31 +154,39 @@ static int split(const char *text, char tok[][16], int max_tok)
     return n;
 }
 
-/* Extract sender callsign + (optional) 4-char locator from a decoded message.
- * Mirrors pskr.pl: for "CQ …" the sender is after CQ (skip 2-char directives
- * like "CQ DX9XYZ …" / "CQ NA …"), otherwise the first token. */
+/* FT8/FT4 standard messages: destination, sender, optional locator/report.
+ * CQ/QRZ may carry a directional or numeric qualifier. WSPR stays unchanged. */
 static int parse_msg(const char *text, const char *mode, char *call, size_t cn, char *grid, size_t gn)
 {
     char tok[8][16];
     int n = split(text, tok, 8);
     if (n == 0) return 0;
     call[0] = grid[0] = '\0';
-
     int ci = 0;
+    bool ft = !strcmp(mode, "FT8") || !strcmp(mode, "FT4");
+    if (ft) {
+        if (!strcmp(tok[0], "CQ") || !strcmp(tok[0], "QRZ")) {
+            ci = 1;
+            if (n > 2 && (!valid_call(tok[1]) || (strlen(tok[1]) == 3 && strspn(tok[1], "0123456789") == 3))) ci = 2;
+        } else {
+            if (n < 2 || (!valid_call(tok[0]) && strcmp(tok[0], "DE") && strcmp(tok[0], "<...>"))) return 0;
+            ci = 1;
+        }
+        if (ci >= n || !valid_call(tok[ci]) || !strcmp(tok[ci], "RR73") || strspn(tok[ci], "0123456789") == strlen(tok[ci])) return 0;
+        snprintf(call, cn, "%s", tok[ci]);
+        int gi = ci + 1;
+        if (gi < n && !strcmp(tok[gi], "R")) gi++;
+        if (gi < n && valid_grid(tok[gi]) && strcmp(tok[gi], "RR73")) snprintf(grid, gn, "%s", tok[gi]);
+        return 1;
+    }
     if (!strcmp(tok[0], "CQ")) {
         ci = 1;
-        if (n > 2 && strlen(tok[1]) <= 2) ci = 2; /* "CQ DX9…"→1, "CQ NA S52…"→2 */
-    } else if (!strcmp(tok[0], "QRZ")) {
-        ci = 1;
-    }
-    if (ci >= n) return 0;
-    if (!valid_call(tok[ci])) return 0;
+        if (n > 2 && strlen(tok[1]) <= 2) ci = 2;
+    } else if (!strcmp(tok[0], "QRZ")) ci = 1;
+    if (ci >= n || !valid_call(tok[ci])) return 0;
     snprintf(call, cn, "%s", tok[ci]);
-
-    /* locator: any 4-char grid token (not the callsign slot) */
     for (int i = 0; i < n; i++) {
-        if (i == ci) continue;
-        if (valid_grid(tok[i])) { snprintf(grid, gn, "%s", tok[i]); break; }
+        if (i != ci && valid_grid(tok[i])) { snprintf(grid, gn, "%s", tok[i]); break; }
     }
     return 1;
 }
@@ -199,14 +208,15 @@ static bool dedup_check_and_add(const char *mode, const char *call, uint32_t fre
 
 void psk_spot_msg(const char *text, double freq_hz, int snr_db, const char *mode)
 {
-    if (!s_enabled || freq_hz < 100000.0 || freq_hz > 3000000000.0) return;
+    if (!s_q || !s_mu || !s_enabled || freq_hz < 100000.0 || freq_hz > 3000000000.0) { (void)0; return; }
 
     char call[SPOT_CALL_MAX + 1], grid[SPOT_GRID_MAX + 1];
-    if (!parse_msg(text, mode, call, sizeof call, grid, sizeof grid)) return;
+    if (!parse_msg(text, mode, call, sizeof call, grid, sizeof grid)) { (void)0; return; }
     if (grid[0] == '\0' && mode[0] == 'W') return; /* WSPR always carries a grid */
 
     uint32_t now = (uint32_t)time(NULL);
     if (xSemaphoreTake(s_mu, pdMS_TO_TICKS(100)) != pdTRUE) return;
+    if (!s_enabled) { xSemaphoreGive(s_mu); return; }
     bool fresh = dedup_check_and_add(mode, call, (uint32_t)(freq_hz + 0.5), now);
     if (fresh && s_qn < QUEUE_N) {
         spot_t *s = &s_q[s_qh];
@@ -327,35 +337,26 @@ static void sender_task(void *arg)
         size_t len = build_dgram(buf, max_spots);
         xSemaphoreGive(s_mu);
 
-        if (len && send_dgram(buf, len)) {
-            ESP_LOGI(TAG, "datagram sent (%u bytes):", (unsigned)len);
+        if (len && s_enabled && send_dgram(buf, len)) {
             ESP_LOG_BUFFER_HEX(TAG, buf, len < 160 ? len : 160); /* for format checks */
             s_sent++;
-        } else if (len) {
-            ESP_LOGW(TAG, "send failed");
+        } else if (len && s_enabled) {
+            ESP_LOGE(TAG, "PSK send failed");
         }
     }
 }
 
 /* ---- public API --------------------------------------------------------------------- */
 
-static void nvs_save_enabled(void)
-{
-    nvs_handle_t h;
-    if (nvs_open("psk", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_u8(h, "en", s_enabled ? 1 : 0);
-        nvs_commit(h);
-        nvs_close(h);
-    }
-}
-
 bool psk_enabled(void) { return s_enabled; }
 
 void psk_set_enabled(bool on)
 {
     s_enabled = on;
-    nvs_save_enabled();
-    ESP_LOGI(TAG, "PSK Reporter upload %s", on ? "ON" : "OFF");
+    if (!on && s_mu && xSemaphoreTake(s_mu, portMAX_DELAY)==pdTRUE) {
+        s_qn=0; s_qh=0;
+        xSemaphoreGive(s_mu);
+    }
 }
 
 int psk_status(void)
@@ -368,17 +369,17 @@ uint32_t psk_spots_sent(void) { return s_sent; }
 
 void psk_init(void)
 {
+    s_q = heap_caps_calloc(QUEUE_N, sizeof(*s_q), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_q) { ESP_LOGE(TAG, "PSK PSRAM queue allocation failed"); return; }
     s_mu = xSemaphoreCreateMutex();
+    if (!s_mu) { heap_caps_free(s_q); s_q = NULL; ESP_LOGE(TAG, "PSK mutex allocation failed"); return; }
     s_rid = esp_random();
 
-    uint8_t en = PSK_ENABLED_DEFAULT;
-    nvs_handle_t h;
-    if (nvs_open("psk", NVS_READONLY, &h) == ESP_OK) {
-        nvs_get_u8(h, "en", &en);
-        nvs_close(h);
-    }
-    s_enabled = en != 0;
+    s_enabled = false; /* Always OFF at boot. */
 
-    xTaskCreatePinnedToCore(sender_task, "psk_tx", 6144, NULL, 2, NULL, 0);
-    ESP_LOGI(TAG, "uploader started (%s), upload %s", PSK_CALLSIGN, s_enabled ? "ON" : "OFF");
+    if (xTaskCreatePinnedToCore(sender_task, "psk_tx", 6144, NULL, 2, NULL, 0) != pdPASS) {
+        s_enabled = false;
+        ESP_LOGE(TAG, "PSK sender task allocation failed");
+        return;
+    }
 }

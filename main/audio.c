@@ -51,6 +51,8 @@ void audio_ft8_tx_monitor_set_ft4(bool ft4)
     __atomic_store_n(&s_ft8_tx_is_ft4, ft4 ? 1u : 0u, __ATOMIC_RELAXED);
 }
 
+void audio_wspr_tx_monitor_set(void) { __atomic_store_n(&s_ft8_tx_is_ft4, 2u, __ATOMIC_RELAXED); }
+
 void audio_ft8_tx_monitor_start(void)
 {
     __atomic_store_n(&s_ft8_tx_symbol, 0u, __ATOMIC_RELAXED);
@@ -103,8 +105,8 @@ static void audio_out_task(void *arg)
             const size_t frames = 480;
             const uint32_t symbol = __atomic_load_n(&s_ft8_tx_symbol, __ATOMIC_RELAXED);
             /* Frequency: 1500 + symbol * 6.25 Hz. Phase accumulator, no libm. */
-            const bool ft4 = __atomic_load_n(&s_ft8_tx_is_ft4, __ATOMIC_RELAXED) != 0;
-            const uint64_t hz_x100 = 150000ULL + (uint64_t)symbol * (ft4 ? 2083ULL : 625ULL);
+            const uint32_t ft4 = __atomic_load_n(&s_ft8_tx_is_ft4, __ATOMIC_RELAXED);
+            const uint64_t hz_x100 = 150000ULL + (uint64_t)symbol * (ft4 == 2 ? 146ULL : ft4 ? 2083ULL : 625ULL);
             const uint32_t step = (uint32_t)((hz_x100 * (1ULL << 32)) /
                                               ((uint64_t)AUDIO_SAMPLE_RATE * 100ULL));
             for (size_t i = 0; i < frames; ++i) {
@@ -192,7 +194,6 @@ void audio_init(void)
         return;
     }
     xTaskCreatePinnedToCore(audio_out_task, "audio_out", 4096, NULL, 13, NULL, 1);
-    ESP_LOGI(TAG, "speaker up at %d Hz", AUDIO_SAMPLE_RATE);
 }
 
 void audio_play(const int16_t *mono, int n)

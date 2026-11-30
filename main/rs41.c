@@ -15,7 +15,6 @@
 #include <string.h>
 #include "esp_log.h"
 
-static const char *TAG = "rs41";
 
 #define SPS          10   /* samples per bit @ 48 kHz / 4800 baud */
 #define HDR_BITS     64
@@ -463,33 +462,8 @@ void rs41_reset(void)
 
 static void finish_frame(void)
 {
-    int ok = rs41_decode_frame(s_raw, s_len, &s_info);
+    rs41_decode_frame(s_raw, s_len, &s_info);
     s_info.eye = fabsf(s_eye);
-    char bt[40] = "";
-    for (int i = 0; i < s_info.nblk && i < 10; i++) {
-        char t[5];
-        snprintf(t, sizeof t, "%02X ", s_info.btype[i]);
-        strcat(bt, t);
-    }
-    if (!ok) {
-        ESP_LOGW(TAG, "bad frame: markers %d/7, RS %d, eye %.2f rad/sample (good ~0.6)", s_info.mk, s_info.rs_fixed,
-                 s_info.eye);
-        /* Raw de-whitened bytes of the first few bad frames (then every 20th), so the
-         * frame layout of an unsupported sonde can be inspected offline. */
-        if (s_info.frames_bad <= 3 || s_info.frames_bad % 20 == 0) {
-            char line[3 * 32 + 1];
-            for (int off = 0; off < 0xC0 && off < s_len; off += 32) {
-                int n = 0;
-                for (int i = 0; i < 32 && off + i < s_len; i++)
-                    n += snprintf(line + n, sizeof line - n, "%02X ", s_raw[off + i] ^ MASK[(off + i) % MASK_LEN]);
-                ESP_LOGW(TAG, "raw[%03X] %s", off, line);
-            }
-        }
-    } else {
-        if (s_info.seq <= 3) ESP_LOGI(TAG, "valid blocks: %s", bt);
-        ESP_LOGI(TAG, "%s #%u  %.5f %.5f  %.0f m  sats %u  RS %d", s_info.id, (unsigned)s_info.frame_no,
-                 s_info.lat, s_info.lon, s_info.alt, (unsigned)s_info.sats, s_info.rs_fixed);
-    }
     publish();
     s_state = ST_SEARCH;
     memset(s_sr, 0, sizeof s_sr);

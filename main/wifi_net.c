@@ -83,15 +83,14 @@ static void configure_wifi(void)
     }
     e = esp_wifi_start();
     s_started = e == ESP_OK;
-    ESP_LOGI(TAG, "mode %s start: %s", wifi_net_mode_name(), esp_err_to_name(e));
-    if (s_mode != 0) ESP_LOGI(TAG, "AP %s / %s - http://%s/", AP_SSID, AP_PASSWORD, s_ap_ip);
+    if (s_mode != 0) (void)0;
 }
 
 
 static void sntp_cb(struct timeval *tv)
 {
+    (void)tv;
     s_time_ok = true;
-    ESP_LOGI(TAG, "time synced: %s", ctime(&tv->tv_sec));
 }
 
 static void net_evt(void *arg, esp_event_base_t base, int32_t id, void *data)
@@ -108,7 +107,6 @@ static void net_evt(void *arg, esp_event_base_t base, int32_t id, void *data)
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
         snprintf(s_ip, sizeof s_ip, IPSTR, IP2STR(&e->ip_info.ip));
-        ESP_LOGI(TAG, "got IP %s", s_ip);
         xEventGroupSetBits(s_ev, EV_GOT_IP);
         if (!s_sntp_started) {
             s_sntp_started = true;

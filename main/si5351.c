@@ -1,5 +1,6 @@
 #include "si5351.h"
 #include "audio.h"
+#include "wspr.h"
 #include "bsp_tab5.h"
 #include "driver/i2c_master.h"
 #include "driver/gpio.h"
@@ -123,8 +124,6 @@ if (err == ESP_OK) {
     /* Mute output at startup; never rely on Si5351 power-on defaults. */
     err = i2c_master_transmit(s_dev, (const uint8_t[]){3, 0xFF}, 2, 100);
     if (err != ESP_OK) return err;
-    ESP_LOGW(TAG, "Si5351 detected - calibration %.1f ppm",
-             calibration_ppm_x10 / 10.0);
 } else {
         ESP_LOGW(TAG, "Si5351 not detected at 0x60");
     }
@@ -148,6 +147,9 @@ static char s_tx_label[64] = "CQ 9A3ZI JN86";
 static volatile bool s_tone_running;
 /* TX protocol is latched before the worker starts; FT8 remains default. */
 static volatile bool s_tx_ft4;
+static volatile bool s_tx_wspr;
+static uint8_t s_wspr_tones[162];
+static uint64_t s_wspr_base;
 static volatile bool s_tone_stop;
 static portMUX_TYPE s_swap_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t s_swap_tones[FT4_NN > FT8_NN ? FT4_NN : FT8_NN];
@@ -155,7 +157,7 @@ static volatile bool s_swap_pending;
 
 esp_err_t si5351_ft8_replace_active_message(const char *to, const char *from, const char *extra)
 {
-    if (!s_tone_running || s_tone_stop || !to || !from || !extra)
+    if (s_tx_wspr || !s_tone_running || s_tone_stop || !to || !from || !extra)
         return ESP_ERR_INVALID_STATE;
     ftx_message_t msg;
     ftx_message_init(&msg);
@@ -168,7 +170,6 @@ esp_err_t si5351_ft8_replace_active_message(const char *to, const char *from, co
     memcpy(s_swap_tones, new_tones, sizeof(new_tones));
     s_swap_pending = true;
     portEXIT_CRITICAL(&s_swap_mux);
-    ESP_LOGW(TAG, "CQ replaced with directed FT8 reply at next symbol");
     return ESP_OK;
 }
 
@@ -297,7 +298,6 @@ esp_err_t si5351_set_frequency_cHz(uint64_t freq_cHz)
         if (err != ESP_OK) return err;
         s_ms_div = div;
         s_output_configured = true;
-        ESP_LOGI(TAG, "CLK0 divider /%lu", (unsigned long)div);
     }
     return ESP_OK;
 }
@@ -314,7 +314,7 @@ esp_err_t si5351_test_10mhz(void)
         /* Keep antenna on TX if muting the oscillator cannot be confirmed. */
         if (si5351_clk0_enable(false) == ESP_OK) (void)relay_set_tx(false);
     }
-    if (err == ESP_OK) ESP_LOGI(TAG, "CLK0 10.000000 MHz, cal %.1f ppm", calibration_ppm_x10 / 10.0);
+    if (err == ESP_OK) (void)0;
     else ESP_LOGE(TAG, "CLK0 10 MHz failed: %s", esp_err_to_name(err));
     return err;
 }
@@ -325,7 +325,7 @@ static void wait_until_us(int64_t target)
         int64_t remain = target - esp_timer_get_time();
         if (remain <= 0) break;
         if (remain > 3000) {
-            TickType_t ticks = pdMS_TO_TICKS((uint32_t)((remain - 1000) / 1000));
+            TickType_t ticks = pdMS_TO_TICKS((uint32_t)((remain > 20000 ? 20000 : remain - 1000) / 1000));
             vTaskDelay(ticks > 0 ? ticks : 1);
         } else {
             taskYIELD();
@@ -343,9 +343,7 @@ static bool s_sntp_attempted = false;
 static bool wait_for_ft8_slot(int64_t *start_us)
 {
     const int64_t slot_len = s_tx_ft4 ? 7500000LL : 15000000LL;
-    ESP_LOGI(TAG, "WAIT: UTC clock and next %s slot", s_tx_ft4 ? "7.5-second FT4" : "15-second FT8");
     const int64_t deadline = esp_timer_get_time() + 60000000LL;
-    int64_t last_log = 0;
 
     while (!s_tone_stop) {
         const int64_t mono = esp_timer_get_time();
@@ -363,9 +361,7 @@ static bool wait_for_ft8_slot(int64_t *start_us)
                 esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
                 esp_sntp_setservername(0, "pool.ntp.org");
                 esp_sntp_init();
-                ESP_LOGI(TAG, "WAIT: SNTP initialized");
             } else {
-                ESP_LOGI(TAG, "WAIT: SNTP already active");
             }
         }
 
@@ -390,23 +386,12 @@ static bool wait_for_ft8_slot(int64_t *start_us)
             int64_t target_utc_us = next_slot + FT8_TX_TIME_OFFSET_US;
             if (fast && target_utc_us < utc_us + FT8_FAST_PREP_US)
                 target_utc_us = utc_us + FT8_FAST_PREP_US;
-            ESP_LOGI(TAG, "WAIT: %s UTC slot %lld, offset %lld ms, scheduled +%lld ms (clock=%s)",
-                     fast ? "FAST" : "NORMAL",
-                     (long long)(next_slot / 1000000LL),
-                     (long long)(FT8_TX_TIME_OFFSET_US / 1000LL),
-                     (long long)((target_utc_us - next_slot) / 1000LL),
-                     clock_valid ? "system" : "cached");
             *start_us = target_utc_us - s_utc_minus_mono_us;
             return true;
         }
         if (mono >= deadline) {
             ESP_LOGE(TAG, "WAIT: UTC unavailable after 60 seconds");
             return false;
-        }
-        if (mono - last_log >= 5000000LL) {
-            ESP_LOGW(TAG, "WAIT: system time=%lld, waiting for NTP",
-                     (long long)tv.tv_sec);
-            last_log = mono;
         }
         vTaskDelay(pdMS_TO_TICKS(100));
     }
@@ -416,7 +401,7 @@ static bool wait_for_ft8_slot(int64_t *start_us)
 /* Override an AUTO SEQ frame that is only queued, never one already on air. */
 esp_err_t si5351_ft8_takeover_queued_send(const char *to, const char *from, const char *extra)
 {
-    if (!s_tone_running || s_tone_stop || s_relay_tx || s_tone_index >= 0)
+    if (s_tx_wspr || !s_tone_running || s_tone_stop || s_relay_tx || s_tone_index >= 0)
         return ESP_ERR_INVALID_STATE;
     if (!to || !from || !extra) return ESP_ERR_INVALID_ARG;
     ftx_message_t msg;
@@ -431,7 +416,6 @@ esp_err_t si5351_ft8_takeover_queued_send(const char *to, const char *from, cons
     s_swap_pending = true;
     s_manual_takeover = true;
     portEXIT_CRITICAL(&s_swap_mux);
-    ESP_LOGW(TAG, "Manual SEND takes over queued AUTO frame");
     return ESP_OK;
 }
 
@@ -475,7 +459,6 @@ restart_schedule:
         int64_t slot_start_us = (wall_us / slot_us) * slot_us;
         if (s_requested_tx_parity >= 0 &&
             ((slot_start_us / slot_us) & 1LL) != s_requested_tx_parity) {
-            ESP_LOGW(TAG, "LATE SEND: not our TX parity slot");
             goto finish;
         }
         start_us = mono + slot_start_us + FT8_TX_TIME_OFFSET_US - wall_us;
@@ -485,16 +468,12 @@ restart_schedule:
             first_symbol = (int)((ready_us - start_us + (symbol_us - 1)) / symbol_us);
         }
         if (first_symbol >= symbol_count) {
-            ESP_LOGW(TAG, "LATE SEND: FT8 frame already finished");
             goto finish;
         }
-        ESP_LOGW(TAG, "LATE SEND: skip %d symbols, finish at original UTC frame end", first_symbol);
     } else if (!wait_for_ft8_slot(&start_us)) goto finish;
     if (s_manual_takeover) goto restart_schedule;
-    ESP_LOGI(TAG, "WAIT: prepared FT8 frame %s", s_tx_label);
 
     const uint64_t tx_base_chz = s_ft8_base_chz;
-    ESP_LOGI(TAG, "FT8 RF base: %llu cHz", (unsigned long long)tx_base_chz);
     /* A decoded CQ reply can arrive while the next CQ is queued. */
     portENTER_CRITICAL(&s_swap_mux);
     if (s_swap_pending) {
@@ -562,7 +541,6 @@ finish:
             ESP_LOGE(TAG, "Failed to restore RX relay");
     }
     audio_ft8_tx_monitor_stop();
-    ESP_LOGI(TAG, "DONE: digital output disabled");
     portENTER_CRITICAL(&s_swap_mux);
     s_swap_pending = false;
     portEXIT_CRITICAL(&s_swap_mux);
@@ -576,6 +554,7 @@ esp_err_t si5351_tone_test_start_parity(int parity)
     if (parity < -1 || parity > 1) return ESP_ERR_INVALID_ARG;
     if (s_tone_running || !s_dev) return ESP_ERR_INVALID_STATE;
     s_swap_pending = false;
+    s_tx_wspr = false;
     s_tx_ft4 = false;
     s_manual_takeover = false;
     s_requested_tx_parity = parity;
@@ -617,7 +596,6 @@ esp_err_t si5351_tone_test_start(void)
 
 void si5351_tone_test_stop(void)
 {
-    ESP_LOGW(TAG, "CQ DIAG: stop requested running=%d relay=%d", (int)s_tone_running, (int)s_relay_tx);
     s_tone_stop = true;
     /* Also stop the continuous 10 MHz calibration carrier when idle. */
     if (!s_tone_running && s_dev) {
@@ -660,6 +638,7 @@ esp_err_t si5351_ft4_start_parity(int parity)
     s_force_immediate_tx = false;
     s_tone_stop = false;
     s_tone_index = -1;
+    s_tx_wspr = false;
     s_tx_ft4 = true;
     s_tone_running = true;
     if (xTaskCreate(tone_task, "si5351_ft4", 4096, NULL, 4, NULL) != pdPASS) {
@@ -667,5 +646,44 @@ esp_err_t si5351_ft4_start_parity(int parity)
         s_tone_index = -1;
         return ESP_ERR_NO_MEM;
     }
+    return ESP_OK;
+}
+
+static void wspr_tx_task(void *arg)
+{
+    (void)arg;
+    struct timeval tv; gettimeofday(&tv,NULL);
+    int64_t wall=(int64_t)tv.tv_sec*1000000LL+tv.tv_usec;
+    int64_t start=esp_timer_get_time()+((wall/120000000LL+1)*120000000LL+1000000LL-wall);
+    if(si5351_clk0_enable(false)!=ESP_OK) goto done;
+    if(si5351_set_frequency_cHz(s_wspr_base+(s_wspr_tones[0]*1200000ULL+4096)/8192)!=ESP_OK) goto done;
+    while(!s_tone_stop && esp_timer_get_time()<start-FT8_RELAY_SETTLE_MS*1000LL) vTaskDelay(pdMS_TO_TICKS(10));
+    if(s_tone_stop || relay_set_tx(true)!=ESP_OK) goto done;
+    audio_wspr_tx_monitor_set(); audio_ft8_tx_monitor_start();
+    vTaskDelay(pdMS_TO_TICKS(FT8_RELAY_SETTLE_MS));
+    wait_until_us(start);
+    if(s_tone_stop || esp_timer_get_time()-start>100000LL) goto done;
+    s_tone_index=0; audio_ft8_tx_monitor_symbol(s_wspr_tones[0]);
+    if(si5351_clk0_enable(true)!=ESP_OK) goto done;
+    for(int i=1;i<162 && !s_tone_stop;i++) {
+        wait_until_us(start+(int64_t)i*2048000LL/3);
+        if(s_tone_stop) break;
+        if(si5351_set_frequency_cHz(s_wspr_base+(s_wspr_tones[i]*1200000ULL+4096)/8192)!=ESP_OK) goto done;
+        s_tone_index=i; audio_ft8_tx_monitor_symbol(s_wspr_tones[i]);
+    }
+    wait_until_us(start+110592000LL);
+done:
+    s_tone_index=-1;
+    if(si5351_clk0_enable(false)==ESP_OK) { vTaskDelay(pdMS_TO_TICKS(FT8_RELAY_RELEASE_MS)); (void)relay_set_tx(false); }
+    else ESP_LOGE(TAG,"WSPR CLK0 mute failed; relay held TX");
+    audio_ft8_tx_monitor_stop(); s_tx_wspr=false; s_tone_running=false; vTaskDelete(NULL);
+}
+bool si5351_wspr_running(void) { return s_tx_wspr && s_tone_running; }
+esp_err_t si5351_wspr_start(const char *call,const char *grid,int power,uint64_t base)
+{
+    if(s_tone_running || !s_dev || s_relay_tx || time(NULL)<1760000000LL) return ESP_ERR_INVALID_STATE;
+    if(!wspr_encode(call,grid,power,s_wspr_tones)) return ESP_ERR_INVALID_ARG;
+    s_wspr_base=base; s_tone_stop=false; s_tone_index=-1; s_tx_wspr=true; s_tone_running=true;
+    if(xTaskCreate(wspr_tx_task,"wspr_tx",4096,NULL,4,NULL)!=pdPASS) {s_tx_wspr=false;s_tone_running=false;return ESP_ERR_NO_MEM;}
     return ESP_OK;
 }

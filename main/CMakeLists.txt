@@ -1,6 +1,6 @@
 idf_component_register(
     SRCS
-        "main.c" "sdr.c" "dsp.c" "aprs.c" "audio.c" "ui.c" "rs41.c" "rs41_log.c" "ft8.c" "ft4.c" "wspr.c"
+        "main.c" "sdr.c" "dsp.c" "aprs.c" "audio.c" "ui.c" "rs41.c" "rs41_log.c" "ft8.c" "ft4.c" "wspr.c" "wsprnet.c"
         "wifi_net.c" "web_mirror.c" "station_settings.c" "psk.c" "bandplan.c" "lora_aprs.c" "horus.c" "horus_decoder.c"
         "horus_v3.c" "si5351.c"
         "horuslib/fsk.c" "horuslib/kiss_fft.c" "horuslib/kiss_fftr.c"
@@ -54,7 +54,7 @@ idf_component_register(
     INCLUDE_DIRS "." "ft8lib" "horusbinaryv3"
     REQUIRES bsp librtlsdr usb esp_timer esp_driver_ppa espressif__esp-dsp
              esp_driver_spi esp_driver_gpio esp_wifi espressif__esp_wifi_remote
-             esp_netif esp_event nvs_flash lwip fatfs sdmmc esp_http_server
+             esp_netif esp_event nvs_flash lwip fatfs sdmmc esp_http_server esp_http_client
 )
 
 # The ASN.1 headers are also included by horus_v3.c, so the macro must be

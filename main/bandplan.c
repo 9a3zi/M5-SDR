@@ -31,7 +31,6 @@
 #include "wifi_net.h"
 #include "net_cfg.h"
 
-static const char *TAG = "bandplan";
 
 #define NVS_NS "bplan"
 
@@ -182,7 +181,6 @@ void bandplan_init(void)
         memcpy(s_user, PL_USER_DEFAULT, sizeof PL_USER_DEFAULT);
         user_save();
     }
-    ESP_LOGI(TAG, "planner init: plan=%d, user slots=%d", s_active, s_user_n);
 }
 
 /* ---- selection / application --------------------------------------------------- */
@@ -205,9 +203,6 @@ static void apply_slot(int plan, int idx, const bp_slot_t *s)
 {
     uint32_t f = bandplan_slot_freq(s);
     s_applied = (plan << 8) | idx;
-    ESP_LOGI(TAG, "apply: %s %s @ %lu Hz (slot %d, plan %d)",
-             dsp_mode_name(s->mode), bandplan_band_name(f, (char[8]){0}, 8),
-             (unsigned long)f, idx, plan);
     if (s_cb) s_cb(s->mode, f);
 }
 

@@ -28,6 +28,8 @@
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
+#include "sdkconfig.h"
 #include "psk.h"
 #include "sdr.h"
 #define FT4_YIELD() vTaskDelay(1) /* let the UI and the idle task run during long decodes */
@@ -53,9 +55,9 @@ static const char *TAG = "ft4";
 #define STRIDE      (TIME_OSR * FREQ_OSR * NUM_BINS)
 
 #define SLOT_SAMPLES (SR * 15 / 2)            /* 180000                               */
-#define EARLY_BLOCKS 118                   /* first focused QSO decode */
-#define FOCUS_RETRY_BLOCKS 124             /* retry weak QSO signal before full decode */
-#define WIN_BLOCKS   148                   /* 14.7 s: decode window length         */
+#define EARLY_BLOCKS 108                   /* first focused QSO decode */
+#define FOCUS_RETRY_BLOCKS 114             /* retry weak QSO signal before full decode */
+#define WIN_BLOCKS   120                   /* 14.7 s: decode window length         */
 #define PRE_ROLL     3600                 /* locked window starts 0.3 s early     */
 #define W_CAP        360                  /* waterfall blocks kept                */
 #define W_DROP       160
@@ -606,7 +608,6 @@ static void lock_to(int64_t boundary)
     s_focus_retry_done = false;
     s_focus_found_early = false;
     s_stat.locked = true;
-    ESP_LOGI(TAG, "slot phase locked");
 }
 
 static void do_scan_decode(void)
@@ -681,7 +682,6 @@ static void do_locked_decode(void)
         s_locked = false;
         s_stat.locked = false;
         s_next_scan = s_total_blocks + SCAN_STEP;
-        ESP_LOGI(TAG, "no decodes for %d slots: scanning again", s_empty);
     }
     (void)added;
 }
@@ -753,8 +753,18 @@ void ft4_start(void)
 #ifdef ESP_PLATFORM
     static int started;
     if (!started) {
-        started = 1;
-        xTaskCreatePinnedToCore(ft4_task, "ft4", 24 * 1024, NULL, 3, NULL, 0); /* below the UI task (6) */
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+        BaseType_t rc = xTaskCreatePinnedToCoreWithCaps(ft4_task, "ft4",
+            24 * 1024, NULL, 3, NULL, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (rc == pdPASS) {
+            started = 1;
+        } else ESP_LOGE(TAG, "FT4 PSRAM task allocation failed");
+#else
+        if (xTaskCreatePinnedToCore(ft4_task, "ft4", 24 * 1024, NULL, 3, NULL, 0) == pdPASS) {
+            started = 1;
+            ESP_LOGW(TAG, "FT4 stack INTERNAL: enable external stack memory in sdkconfig");
+        } else ESP_LOGE(TAG, "FT4 task allocation failed");
+#endif
     }
 #endif
 }

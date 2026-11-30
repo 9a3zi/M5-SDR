@@ -195,10 +195,6 @@ static volatile int s_mode_pub;    /* what dsp_get_mode() reports */
 static volatile int s_req_mode = -1;
 
 /* HORUS speaker PCM diagnostic, owned entirely by iq_proc_task. */
-static uint64_t s_horus_pcm_sum_sq;
-static uint64_t s_horus_pcm_count;
-static uint32_t s_horus_pcm_peak;
-static uint64_t s_horus_pcm_zero;
 
 
 static inline float af_run(float x); /* FM audio low-pass, defined with the filter design below */
@@ -263,7 +259,7 @@ static void fft_block(void)
         s_fft[2 * i] = ((float)s_blk[2 * i] - 127.4f) * wi;
         s_fft[2 * i + 1] = ((float)s_blk[2 * i + 1] - 127.4f) * wi;
     }
-    esp_err_t fft_err = dsps_fft2r_fc32(s_fft, FFT_N);
+    esp_err_t fft_err = (s_mode == DSP_MODE_WSPR ? dsps_fft2r_fc32_ansi(s_fft, FFT_N) : dsps_fft2r_fc32(s_fft, FFT_N));
     if (fft_err != ESP_OK) {
         ESP_LOGE(TAG, "FFT calculation failed: %d", (int)fft_err);
         return;
@@ -288,7 +284,7 @@ static void fft_lo(void)
         s_fft[2 * i] = s_lo_buf[2 * i] * wi;
         s_fft[2 * i + 1] = s_lo_buf[2 * i + 1] * wi;
     }
-    esp_err_t fft_err = dsps_fft2r_fc32(s_fft, FFT_N);
+    esp_err_t fft_err = (s_mode == DSP_MODE_WSPR ? dsps_fft2r_fc32_ansi(s_fft, FFT_N) : dsps_fft2r_fc32(s_fft, FFT_N));
     if (fft_err != ESP_OK) {
         ESP_LOGE(TAG, "FFT calculation failed: %d", (int)fft_err);
         return;
@@ -327,18 +323,27 @@ const char *dsp_mode_name(int mode);
 /* Called after every block: runs the spectrum FFT when due. */
 static void fft_service(int *blocks)
 {
+    static int64_t last_wspr_fft;
+    bool limited = s_mode == DSP_MODE_WSPR;
+    int64_t now = esp_timer_get_time();
+    if (!limited) last_wspr_fft = 0;
+    bool due = !limited || !last_wspr_fft || now - last_wspr_fft >= 100000;
     if (s_rate == RATE_LO) {
         if (s_lo_n >= FFT_N) { /* a full 1024-sample window of the 96 kS/s stream is ready */
-            fft_lo();
             s_lo_n = 0;
-            if (s_acc_cnt >= FFT_PER_FRAME) snapshot();
+            if (!due) return;
+            fft_lo();
+            if (limited) last_wspr_fft = now;
+            if (s_acc_cnt >= (limited ? 1 : FFT_PER_FRAME)) snapshot();
         }
         return;
     }
     if (++*blocks >= FFT_EVERY) {
         *blocks = 0;
+        if (!due) return;
         fft_block();
-        if (s_acc_cnt >= FFT_PER_FRAME) snapshot();
+        if (limited) last_wspr_fft = now;
+        if (s_acc_cnt >= (limited ? 1 : FFT_PER_FRAME)) snapshot();
     }
 }
 
@@ -347,25 +352,7 @@ static void iq_proc_task(void *arg)
     (void)arg;
     size_t have = 0;
     int blocks = 0;
-    int64_t busy_us = 0, win0 = esp_timer_get_time();
     while (1) {
-        int64_t now = esp_timer_get_time();
-        if (now - win0 >= 5000000) { /* demod load over the last 5 s (<100 % or audio drops) */
-            ESP_LOGI(TAG, "mode %s: demod load %d %%", dsp_mode_name(s_mode), (int)(busy_us * 100 / (now - win0)));
-            if (s_mode == DSP_MODE_HORUS && s_horus_pcm_count) {
-                float rms = sqrtf((float)((double)s_horus_pcm_sum_sq / (double)s_horus_pcm_count));
-                ESP_LOGI(TAG, "HORUS_PCM rms=%.1f peak=%lu zero=%llu/%llu",
-                         (double)rms, (unsigned long)s_horus_pcm_peak,
-                         (unsigned long long)s_horus_pcm_zero,
-                         (unsigned long long)s_horus_pcm_count);
-            }
-            s_horus_pcm_sum_sq = 0;
-            s_horus_pcm_count = 0;
-            s_horus_pcm_peak = 0;
-            s_horus_pcm_zero = 0;
-            ESP_LOGI(TAG, "iq_proc stack high-water: %u bytes", (unsigned)uxTaskGetStackHighWaterMark(NULL));
-            busy_us = 0; win0 = now;
-        }
         if (lora_aprs_enabled()) {
             have = 0;
             /* No demodulation, decoder feeds or audio while LoRa owns RX. */
@@ -386,9 +373,7 @@ static void iq_proc_task(void *arg)
             continue;
         }
         have = 0;
-        int64_t t0 = esp_timer_get_time();
         process_block();
-        busy_us += esp_timer_get_time() - t0;
         fft_service(&blocks);
     }
 }
@@ -402,7 +387,6 @@ void dsp_start(void)
     }
     dsps_wind_hann_f32(s_window, FFT_N);
     memset(s_acc, 0, sizeof(s_acc));
-    ESP_LOGI(TAG, "demod (WFM/NFM/AM/USB/LSB/CW) + FFT %d starting", FFT_N);
     BaseType_t created = xTaskCreatePinnedToCore(iq_proc_task, "iq_proc", 16384, NULL, 12, NULL, 1);
     if (created != pdPASS) ESP_LOGE(TAG, "Failed to create iq_proc task");
 }
@@ -660,16 +644,6 @@ static void demod_bb(void)
         s_osc_c = oc * m;
         s_osc_s = os * m;
     }
-    if (mode == DSP_MODE_HORUS) {
-        for (int j = 0; j < naud; ++j) {
-            int32_t v = aud[j];
-            uint32_t mag = (uint32_t)(v < 0 ? -v : v);
-            s_horus_pcm_sum_sq += (uint64_t)mag * mag;
-            s_horus_pcm_count++;
-            if (mag > s_horus_pcm_peak) s_horus_pcm_peak = mag;
-            if (v == 0) s_horus_pcm_zero++;
-        }
-    }
     if (naud) audio_play(aud, naud);
 
     if (nif) {
@@ -746,7 +720,7 @@ static void apply_mode(int m)
         s_osc_wc = cosf(s_bb_w0); s_osc_ws = sinf(s_bb_w0);
         design_fir_lp(cut, BB_RATE);
         s_agc_dec = SSB_AGC_DECAY;
-        if (m == DSP_MODE_FT8) ft8_reset();
+        if (m == DSP_MODE_FT8) { ft8_start(); ft8_reset(); }
         if (m == DSP_MODE_FT4) { ft4_start(); ft4_reset(); }
         if (m == DSP_MODE_WSPR) wspr_reset();
         break;

@@ -39,7 +39,6 @@
 #define REG_PKT_RSSI_VALUE 0x1a
 #define IRQ_RX_DONE 0x40
 #define IRQ_CRC_ERR 0x20
-static const char *TAG = "lora_aprs";
 static spi_device_handle_t dev;
 static volatile bool active;
 static volatile bool generic_rx;
@@ -101,7 +100,6 @@ static void publish(const char *line) {
     snprintf(status_line, sizeof status_line, "%s", line);
     revision++;
     portEXIT_CRITICAL(&mux);
-    ESP_LOGI(TAG, "%s", line);
 }
 void lora_aprs_status(char *out, unsigned size) {
     if (!out || !size) return;

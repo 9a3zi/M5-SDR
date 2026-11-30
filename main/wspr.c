@@ -28,6 +28,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "psk.h"
+#include "wsprnet.h"
+#include "wifi_net.h"
+#include <sys/time.h>
 #include "sdr.h"
 #define WSPR_YIELD() vTaskDelay(1)
 static inline int64_t now_us(void) { return esp_timer_get_time(); }
@@ -64,7 +67,7 @@ static const char *TAG __attribute__((unused)) = "wspr";
 #define SCAN_EVERY  64                    /* frames between sync scans (5.5 s)    */
 #define SCAN_BACK   16                    /* overlap with the previous scan       */
 #define SCAN_MAX    160                   /* starts examined per scan (max)       */
-#define MAX_PEAKS   10
+#define MAX_PEAKS   20
 
 #define RING_N      262144                /* 21.8 s of 12 kHz audio: survives a starved task */
 #define MSG_N       24
@@ -191,6 +194,7 @@ static void *s_cfg_mem;
 static float *s_M;                  /* sync metric [SCAN_MAX + SCAN_BACK][NB0]   */
 static float s_tmp[NB];
 
+static uint32_t s_rx_dial;
 static int64_t s_samples;           /* audio samples consumed since reset        */
 static int64_t s_frames;            /* frames produced (newest = s_frames - 1)   */
 static int64_t s_next_start;        /* first start frame not yet scanned         */
@@ -462,11 +466,27 @@ static void add_message(const char *text, float freq, int snr, int drift, int64_
     if (rel >= 60LL * SR) rel -= 120LL * SR;
     if (rel < -60LL * SR) rel += 120LL * SR;
 
+    float display_dt = (float)rel / SR;
+#ifdef ESP_PLATFORM
+    time_t utc_slot = 0;
+    bool utc_valid = false;
+    if (s_st_state != 1 && !s_reset_req && wifi_net_time_ok()) {
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        uint32_t pending = __atomic_load_n(&s_head, __ATOMIC_ACQUIRE) - s_tail;
+        double epoch = tv.tv_sec + tv.tv_usec / 1e6 - ((double)(s_samples - start) + pending) / SR;
+        utc_slot = (time_t)(llround((epoch - 1.0) / 120.0) * 120);
+        display_dt = (float)(epoch - utc_slot - 1.0);
+        utc_valid = true;
+    }
+#endif
+
     __atomic_store_n(&s_lockseq, s_lockseq + 1, __ATOMIC_RELEASE);
     wspr_msg_t *m = &s_msgs[s_msg_total % MSG_N];
     m->seq = s_msg_total + 1;
+    m->slot = (int32_t)llround((double)(start - s_grid - SR) / (120.0 * SR));
     m->snr = (int16_t)snr;
-    m->dt = (float)rel / SR;
+    m->dt = display_dt;
     m->freq = freq;
     m->drift = (int8_t)drift;
     copy_str(m->text, sizeof m->text, text);
@@ -474,10 +494,16 @@ static void add_message(const char *text, float freq, int snr, int drift, int64_
     __atomic_store_n(&s_lockseq, s_lockseq + 1, __ATOMIC_RELEASE);
 
 #ifdef ESP_PLATFORM
-    { /* upload to PSK Reporter: RF freq = dial centre + audio tone */
-        sdr_stats_t sst;
-        sdr_get_stats(&sst);
-        psk_spot_msg(text, (double)sst.center_freq + (double)freq, snr, "WSPR");
+    if (s_st_state != 1 && !s_reset_req && !s_drops) {
+        sdr_stats_t st; sdr_get_stats(&st);
+        if (s_rx_dial && st.center_freq == s_rx_dial)
+            psk_spot_msg(text, (double)s_rx_dial + (double)freq, snr, "WSPR");
+    }
+    if (utc_valid && !s_reset_req) {
+        sdr_stats_t st; sdr_get_stats(&st);
+        if (s_rx_dial && st.center_freq == s_rx_dial && !s_reset_req && !s_drops) {
+            wsprnet_spot(text, s_rx_dial, freq, snr, display_dt, drift, utc_slot);
+        }
     }
 #endif
 }
@@ -687,6 +713,7 @@ static void scan(void)
 static void soft_reset(bool keep_msgs)
 {
     s_samples = 0;
+    s_rx_dial = 0;
     s_frames = 0;
     s_next_start = 0;
     s_next_scan_frame = SPAN_FR + SCAN_EVERY;
@@ -710,6 +737,9 @@ static void soft_reset(bool keep_msgs)
 /* One hop (HOP audio samples) into the spectrogram; starts a sync scan when due. */
 static void consume_hop(const float *hop)
 {
+#ifdef ESP_PLATFORM
+    if (!s_samples) { sdr_stats_t st; sdr_get_stats(&st); s_rx_dial = st.center_freq; }
+#endif
     memmove(s_hist, s_hist + HOP, (WIN - HOP) * sizeof(float));
     memcpy(s_hist + WIN - HOP, hop, HOP * sizeof(float));
     s_samples += HOP;
@@ -717,6 +747,26 @@ static void consume_hop(const float *hop)
         make_frame();
         if (!s_in_scan && s_frames >= s_next_scan_frame) {
             s_next_scan_frame = s_frames + SCAN_EVERY;
+#ifdef ESP_PLATFORM
+            /* Use the same backlog-adjusted UTC estimate as spot reporting.
+             * Keep the original free-running scan for unsynchronised RX and self-test.
+             * Wide window allows early/late signals and the 5.46 s scan cadence. */
+            if (s_st_state != 1 && wifi_net_time_ok() && !s_drops) {
+                struct timeval tv;
+                gettimeofday(&tv, NULL);
+                uint32_t pending = __atomic_load_n(&s_head, __ATOMIC_ACQUIRE) - s_tail;
+                double epoch = tv.tv_sec + tv.tv_usec / 1e6 - (double)pending / SR;
+                double phase = fmod(epoch, 120.0);
+                if (phase < 0.0) phase += 120.0;
+                if (phase < 104.0 && phase >= 5.0) {
+                    /* Discard only search positions outside the scheduled window;
+                     * audio and spectrogram production continue unchanged. */
+                    int64_t next = s_frames - SPAN_FR;
+                    if (next > s_next_start) s_next_start = next;
+                    return;
+                }
+            }
+#endif
             scan();
         }
     }
@@ -755,9 +805,21 @@ static float st_gauss(uint32_t *rng)
 }
 
 /* Encoder for "K1ABC FN42 37" (per the protocol description), only used by the self-test. */
-static void st_encode(uint8_t *tones)
+bool wspr_encode(const char *callsign, const char *grid, int power, uint8_t *tones)
 {
-    static const char call[6] = {' ', 'K', '1', 'A', 'B', 'C'};
+    char call[6] = {' ', ' ', ' ', ' ', ' ', ' '};
+    if (!callsign || !grid || !tones || strlen(grid)<4 || power<0 || power>60 || (power%10!=0 && power%10!=3 && power%10!=7)) return false;
+    size_t len=strlen(callsign);
+    if (len<3 || len>6) return false;
+    int shift=(callsign[1]>='0' && callsign[1]<='9') ? 1 : 0;
+    if (len+shift>6) return false;
+    memcpy(call+shift,callsign,len);
+    if (call[2]<'0' || call[2]>'9' || call[1]==' ') return false;
+    for(int i=0;i<6;i++) {
+        char ch=call[i];
+        if (!(ch>='A' && ch<='Z') && !(i<3 && ch>='0' && ch<='9') && !(ch==' ' && i!=1 && i!=2)) return false;
+    }
+    if(grid[0]<'A'||grid[0]>'R'||grid[1]<'A'||grid[1]>'R'||grid[2]<'0'||grid[2]>'9'||grid[3]<'0'||grid[3]>'9') return false;
     int c[6];
     for (int i = 0; i < 6; i++) {
         char ch = call[i];
@@ -769,7 +831,7 @@ static void st_encode(uint8_t *tones)
     n = n * 27 + (uint32_t)(c[3] - 10);
     n = n * 27 + (uint32_t)(c[4] - 10);
     n = n * 27 + (uint32_t)(c[5] - 10);
-    uint32_t m = ((uint32_t)((179 - 10 * ('F' - 'A') - 4) * 180 + 10 * ('N' - 'A') + 2) << 7) + 37u + 64u;
+    uint32_t m = ((uint32_t)((179 - 10 * (grid[0] - 'A') - (grid[2]-'0')) * 180 + 10 * (grid[1] - 'A') + (grid[3]-'0')) << 7) + (uint32_t)power + 64u;
     uint8_t bits[81] = {0};
     for (int i = 0; i < 28; i++) bits[i] = (uint8_t)((n >> (27 - i)) & 1u);
     for (int i = 0; i < 22; i++) bits[28 + i] = (uint8_t)((m >> (21 - i)) & 1u);
@@ -780,8 +842,12 @@ static void st_encode(uint8_t *tones)
         par[2 * k] = (uint8_t)parity32(reg & POLY1);
         par[2 * k + 1] = (uint8_t)parity32(reg & POLY2);
     }
-    for (int p = 0; p < NSYM; p++) tones[s_perm[p]] = (uint8_t)(SYNC[s_perm[p]] + 2 * par[p]);
+    int p=0;
+    for(int k=0;k<256;k++) { int j=0; for(int l=0;l<8;l++) j|=((k>>l)&1)<<(7-l); if(j<NSYM) tones[j]=(uint8_t)(SYNC[j]+2*par[p++]); }
+    return true;
 }
+
+static void st_encode(uint8_t *tones) { (void)wspr_encode("K1ABC", "FN42", 37, tones); }
 
 #define ST_SECONDS 250
 
@@ -828,8 +894,6 @@ static void selftest_run(void)
     s_st_speed = (float)(ST_SECONDS / (secs > 0.001 ? secs : 0.001));
     s_st_pct = 100;
     s_st_state = ok ? 2 : 3;
-    ESP_LOGI(TAG, "self-test %s: %d s of audio in %.1f s (%.1fx real time), %u spots", ok ? "PASSED" : "FAILED", ST_SECONDS,
-             secs, (double)s_st_speed, (unsigned)(s_msg_total - before));
     s_tail = __atomic_load_n(&s_head, __ATOMIC_ACQUIRE);
     soft_reset(true); /* back to live audio with a fresh time base (the test spots stay listed) */
 }

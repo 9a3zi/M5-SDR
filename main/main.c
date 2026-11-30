@@ -28,6 +28,7 @@
 #include "wifi_net.h"
 #include "web_mirror.h"
 #include "psk.h"
+#include "wsprnet.h"
 #include "lora_aprs.h"
 #include "rs41_log.h"
 #include "si5351.h"
@@ -44,10 +45,7 @@ static const char *TAG = "tab5-sdr";
 static void draw_test_pattern(void)
 {
     uint16_t *f0 = (uint16_t *)bsp_tab5_display_get_frame_buffer(0);
-    uint16_t *f1 = (uint16_t *)bsp_tab5_display_get_frame_buffer(1);
 
-    ESP_LOGI(TAG, "LCD framebuffer 0: %p", f0);
-    ESP_LOGI(TAG, "LCD framebuffer 1: %p", f1);
 
     if (!f0) {
         ESP_LOGE(TAG, "Framebuffer 0 is NULL");
@@ -69,7 +67,6 @@ static void draw_test_pattern(void)
     }
 
     bsp_tab5_display_flush(0);
-    ESP_LOGI(TAG, "LCD test pattern sent");
 }
 
 /* sdr_open() waits for the dongle. Never call it from app_main():
@@ -78,10 +75,8 @@ static void draw_test_pattern(void)
 static void sdr_usb_task(void *arg)
 {
     (void)arg;
-    ESP_LOGW(TAG, "RTL-SDR: waiting for USB dongle (UI remains available)");
 
     sdr_open();
-    ESP_LOGW(TAG, "RTL-SDR: dongle opened");
 
     if (!sdr_stream_start(SDR_DEFAULT_CENTER_FREQ, SDR_DEFAULT_SAMPLE_RATE)) {
         ESP_LOGE(TAG, "RTL-SDR: unable to start IQ stream; UI remains active");
@@ -89,18 +84,15 @@ static void sdr_usb_task(void *arg)
         return;
     }
 
-    ESP_LOGW(TAG, "RTL-SDR: IQ stream started");
     vTaskDelete(NULL);
 }
 
 void app_main(void)
 {
-    /* Quiet normal operation; keep warnings and errors for diagnostics. */
-    esp_log_level_set("*", ESP_LOG_WARN);
-esp_log_level_set("SI5351", ESP_LOG_INFO);
+    /* Quiet runtime: retain errors only. */
+    esp_log_level_set("*", ESP_LOG_ERROR);
 
-    ESP_LOGI(TAG, "Tab5-SDR boot — free heap %" PRIu32 ", PSRAM %u",
-             esp_get_free_heap_size(), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+
 
     ESP_ERROR_CHECK(bsp_tab5_init(&(bsp_tab5_config_t){
         .display.fb_num = 2, /* double buffer: PPA writes one while the other scans out */
@@ -136,7 +128,7 @@ esp_log_level_set("SI5351", ESP_LOG_INFO);
     audio_init();
     dsp_start();
     /* FT4 decoder starts lazily when FT4 mode is selected, to preserve USB heap. */
-    ft8_start(); /* FT8 decoder task (idle until FT8 mode feeds it audio) */
+    /* FT8 starts lazily on first mode selection, like FT4. */
     wspr_start(); /* WSPR decoder task (likewise) */
     lora_aprs_init();
     ui_start();
@@ -147,6 +139,7 @@ esp_log_level_set("SI5351", ESP_LOG_INFO);
     web_mirror_load_settings();
     web_mirror_start();
     psk_init();
+    wsprnet_init();
 
     /* Enumerate the USB receiver asynchronously. This task can wait for
      * sdr_open() without preventing Tab5 startup. */

@@ -28,8 +28,6 @@ static void log_task(void *arg)
         rs41_info_t r;
         if (rs41_get_info(&r) && r.seq != last_seq) {
             last_seq = r.seq;
-            ESP_LOGI(TAG, "Frame seq=%lu serial=%s have_id=%d crc_blocks=%u",
-                     (unsigned long)r.seq, r.id, (int)r.have_id, (unsigned)r.blk_ok);
             if (r.have_id && r.id[0] && r.blk_ok) {
                 char serial[sizeof(r.id)];
                 size_t n = strnlen(r.id, sizeof(r.id));
@@ -59,10 +57,9 @@ static void log_task(void *arg)
                     fprintf(f, "%d,%u\n", r.rs_fixed, (unsigned)r.blk_ok);
                     if (fflush(f) != 0) ESP_LOGE(TAG, "Flush failed: %s", path);
                     if (fclose(f) != 0) ESP_LOGE(TAG, "Close failed: %s", path);
-                    else ESP_LOGI(TAG, "CSV append: %s frame=%u", path, (unsigned)r.frame_no);
+                    else (void)0;
                 } else ESP_LOGE(TAG, "Cannot append %s (errno=%d)", path, errno);
             } else {
-                ESP_LOGW(TAG, "Frame not logged: missing serial or CRC-valid block");
             }
         }
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -111,6 +108,5 @@ slot.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
         card = NULL;
         return false;
     }
-    ESP_LOGI(TAG, "RS41 CSV logging ready at /sdcard/RS41");
     return true;
 }

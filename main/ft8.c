@@ -28,6 +28,8 @@
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
+#include "sdkconfig.h"
 #include "psk.h"
 #include "sdr.h"
 #define FT8_YIELD() vTaskDelay(1) /* let the UI and the idle task run during long decodes */
@@ -53,9 +55,9 @@ static const char *TAG = "ft8";
 #define STRIDE      (TIME_OSR * FREQ_OSR * NUM_BINS)
 
 #define SLOT_SAMPLES (15 * SR)            /* 180000                               */
-#define EARLY_BLOCKS 84                   /* first focused QSO decode */
-#define FOCUS_RETRY_BLOCKS 88             /* retry weak QSO signal before full decode */
-#define WIN_BLOCKS   92                   /* 14.7 s: decode window length         */
+#define EARLY_BLOCKS 80                   /* first focused QSO decode */
+#define FOCUS_RETRY_BLOCKS 83             /* retry weak QSO signal before full decode */
+#define WIN_BLOCKS   86                   /* 14.7 s: decode window length         */
 #define PRE_ROLL     3600                 /* locked window starts 0.3 s early     */
 #define W_CAP        200                  /* waterfall blocks kept                */
 #define W_DROP       90
@@ -606,7 +608,6 @@ static void lock_to(int64_t boundary)
     s_focus_retry_done = false;
     s_focus_found_early = false;
     s_stat.locked = true;
-    ESP_LOGI(TAG, "slot phase locked");
 }
 
 static void do_scan_decode(void)
@@ -681,7 +682,6 @@ static void do_locked_decode(void)
         s_locked = false;
         s_stat.locked = false;
         s_next_scan = s_total_blocks + SCAN_STEP;
-        ESP_LOGI(TAG, "no decodes for %d slots: scanning again", s_empty);
     }
     (void)added;
 }
@@ -727,11 +727,17 @@ void ft8_process(void)
 /* ---- task -------------------------------------------------------------------------- */
 
 #ifdef ESP_PLATFORM
+static int s_task_gate;
+bool ft8_try_pause(void) { int expected=0; return __atomic_compare_exchange_n(&s_task_gate,&expected,2,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE); }
+void ft8_resume(void) { __atomic_store_n(&s_task_gate,0,__ATOMIC_RELEASE); }
 static void ft8_task(void *arg)
 {
     (void)arg;
     while (1) {
-        ft8_process();
+        int expected=0;
+        if(__atomic_compare_exchange_n(&s_task_gate,&expected,1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+            ft8_process(); __atomic_store_n(&s_task_gate,0,__ATOMIC_RELEASE);
+        }
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 }
@@ -750,8 +756,18 @@ void ft8_start(void)
 #ifdef ESP_PLATFORM
     static int started;
     if (!started) {
-        started = 1;
-        xTaskCreatePinnedToCore(ft8_task, "ft8", 24 * 1024, NULL, 3, NULL, 0); /* below the UI task (6) */
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+        BaseType_t rc = xTaskCreatePinnedToCoreWithCaps(ft8_task, "ft8",
+            24 * 1024, NULL, 3, NULL, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (rc == pdPASS) {
+            started = 1;
+        } else ESP_LOGE(TAG, "FT8 PSRAM task allocation failed");
+#else
+        if (xTaskCreatePinnedToCore(ft8_task, "ft8", 24 * 1024, NULL, 3, NULL, 0) == pdPASS) {
+            started = 1;
+            ESP_LOGW(TAG, "FT8 stack INTERNAL: enable external stack memory in sdkconfig");
+        } else ESP_LOGE(TAG, "FT8 task allocation failed");
+#endif
     }
 #endif
 }

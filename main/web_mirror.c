@@ -161,7 +161,6 @@ void web_mirror_start(void) {
     } else {
         ESP_LOGE(TAG, "Touch server port 81 failed");
     }
-    ESP_LOGI(TAG, "Web Mirror port 80, touch port 81 (LAN only; no authentication)");
 }
 void web_mirror_publish(const uint16_t *pixels) {
     if (!s_enabled || !s_server || !s_frame || !pixels || !s_lock) return;
@@ -200,7 +199,6 @@ void web_mirror_set_enabled(bool enabled) {
         s_last_client_us = 0;
         if (s_touch_server) { httpd_stop(s_touch_server); s_touch_server = NULL; }
         if (s_server) { httpd_stop(s_server); s_server = NULL; }
-        ESP_LOGI(TAG, "Web Mirror stopped");
     } else {
         s_enabled = true;
         web_mirror_start();

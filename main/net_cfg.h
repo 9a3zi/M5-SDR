@@ -24,7 +24,7 @@
 /* Your locator, 4 or 6 characters (e.g. "JN76", "FN42AB"). */
 #define PSK_GRID          "QTHLOC"
 /* Software descriptor shown on pskreporter.info. */
-#define PSK_SW_NAME       "M5-SDR v1.3"
+#define PSK_SW_NAME       "M5-SDR v2.1"
 /* Receiver rig description (optional rigInformation field, 30351.13). */
 #define PSK_RIG           "M5Stack Tab5 + RTL-SDR"
 

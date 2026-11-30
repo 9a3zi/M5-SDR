@@ -32,6 +32,8 @@ int si5351_tone_test_index(void);
 /* FT4 transmit backend; FT4 parity is based on 7.5-second UTC slots. */
 esp_err_t si5351_ft4_set_message(const char *to, const char *from, const char *extra);
 esp_err_t si5351_ft4_start_parity(int parity);
+bool si5351_wspr_running(void);
+esp_err_t si5351_wspr_start(const char *call,const char *grid,int power,uint64_t base);
 #ifdef __cplusplus
 }
 #endif

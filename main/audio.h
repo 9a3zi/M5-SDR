@@ -43,3 +43,5 @@ int audio_ft8_tx_monitor_get_volume(void);
 #ifdef __cplusplus
 }
 #endif
+
+void audio_wspr_tx_monitor_set(void);

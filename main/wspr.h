@@ -28,6 +28,7 @@ extern "C" {
 
 typedef struct {
     uint32_t seq;
+    int32_t slot; /* transmission period relative to decoder grid */
     int16_t snr;          /* approximate SNR in 2500 Hz, dB              */
     float dt;             /* time offset vs. the cycle grid, s           */
     float freq;           /* audio frequency of the lowest tone, Hz      */
@@ -76,6 +77,14 @@ void wspr_selftest(void);
 /* Consume pending audio, update the spectrogram, scan/decode when due. */
 void wspr_process(void);
 
+#ifdef __cplusplus
+}
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+bool wspr_encode(const char *callsign, const char *grid, int power, uint8_t *tones);
 #ifdef __cplusplus
 }
 #endif

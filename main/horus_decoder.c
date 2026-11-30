@@ -182,7 +182,6 @@ static void worker(void *unused)
                     frames++;
                     snprintf(last,sizeof(last),"CRC OK #%lu %.56s",(unsigned long)frames,packet);
                     portEXIT_CRITICAL(&guard);
-                    ESP_LOGI("HORUS", "v%u CRC OK: %s", (unsigned)h->version, packet);
                 }
                 have = 0;
             }

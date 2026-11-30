@@ -60,6 +60,10 @@ int ft8_get_messages(ft8_msg_t *out, int max, ft8_status_t *st);
 /* Do all pending work (consume audio, build waterfall, decode when due).
  * Called by the task; exposed for host tests. */
 void ft8_process(void);
+#ifdef ESP_PLATFORM
+bool ft8_try_pause(void);
+void ft8_resume(void);
+#endif
 
 #ifdef __cplusplus
 }
