@@ -626,10 +626,12 @@ static void ft8_rx_load(void) {
 static void ft8_rx_off(void) { s_ft8_rx_running=false; s_ft8_rx_next=-1; }
 static int s_wspr_hop=0; /* fixed, round, UTC time plan */
 static bool s_wspr_each_slot=false;
+static bool s_wspr_plan_running=false; /* explicit START; not restored at boot */
 static uint32_t s_wspr_mask=0;
 static uint32_t s_wspr_hours[5]={11,58,992,120,11};
 static int s_wspr_edit=0, s_wspr_cursor=-1;
 static int64_t s_wspr_hop_slot=-1;
+static void wspr_plan_off(void) { s_wspr_plan_running=false; s_wspr_hop_slot=-1; }
 static const char *wspr_hop_name(void) { return s_wspr_hop==0?"FIXED":s_wspr_hop==1?"ROUND":"TIME PLAN"; }
 static void wspr_hop_save(void) {
     nvs_handle_t h; if(nvs_open("ui",NVS_READWRITE,&h)!=ESP_OK) return;
@@ -646,7 +648,7 @@ static void wspr_hop_load(void) {
     nvs_get_blob(h,"wshours",s_wspr_hours,&len); nvs_close(h);
 }
 static bool wspr_hop_prepare(int64_t slot) {
-    if(!s_wspr_hop) return true;
+    if(!s_wspr_plan_running || !s_wspr_hop) return true;
     if(s_wspr_hop_slot==slot) return true;
     uint32_t mask=s_wspr_mask;
     if(s_wspr_hop==2) { time_t t=(time_t)(slot*120); struct tm tm; gmtime_r(&t,&tm);
@@ -672,13 +674,13 @@ static bool wspr_tx_start_ui(void)
 }
 static bool wspr_tx_tick(void)
 {
-    if((!s_wspr_auto && !(s_wspr_hop && s_wspr_each_slot)) || !bandplan_time_ok() || s_mode!=DSP_MODE_WSPR || si5351_tone_test_running()) return false;
+    if((!s_wspr_auto && !(s_wspr_plan_running && s_wspr_hop && s_wspr_each_slot)) || !bandplan_time_ok() || s_mode!=DSP_MODE_WSPR || si5351_tone_test_running()) return false;
     int64_t now=time(NULL); if(now<1760000000LL || now%120<110 || now%120>117) return false;
     int64_t slot=now/120+1; if(slot==s_wspr_last_slot) return false;
     s_wspr_last_slot=slot;
     bool tx=s_wspr_auto && (slot*(int64_t)s_wspr_pct)%100 < s_wspr_pct;
-    if(s_wspr_each_slot && s_wspr_hop && !wspr_hop_prepare(slot)) return true;
-    if(!tx) return s_wspr_each_slot && s_wspr_hop;
+    if(s_wspr_plan_running && s_wspr_each_slot && s_wspr_hop && !wspr_hop_prepare(slot)) return true;
+    if(!tx) return s_wspr_plan_running && s_wspr_each_slot && s_wspr_hop;
     return wspr_tx_start_ui();
 }
 static char s_qso_preview[48];
@@ -3095,7 +3097,7 @@ static bool rs_scan_tick(void)
 static void set_mode(int mode)
 {
     if (mode < 0 || mode >= DSP_MODE_COUNT) mode = DSP_MODE_WFM;
-    if (s_mode == DSP_MODE_WSPR && mode != s_mode) { s_wspr_auto=false; if(si5351_wspr_running()) si5351_tone_test_stop(); }
+    if (s_mode == DSP_MODE_WSPR && mode != s_mode) { wspr_plan_off(); s_wspr_auto=false; if(si5351_wspr_running()) si5351_tone_test_stop(); }
     if (is_panel_mode(s_mode) && !is_panel_mode(mode)) {
         rect(0, WF_Y0, LW, WF_H, RGB565(0, 0, 0)); /* clear the text panel */
         s_panel_mode = -1;
@@ -4046,8 +4048,11 @@ static void draw_menu(void)
         for(int i=0;i<n;i++) { box_t r={12+(i%3)*208,85+(i/3)*48,200,42}; char nm[8];
             snprintf(b,sizeof b,"%s %s",bandplan_band_name(f[i],nm,sizeof nm),(mask&(1u<<i))?"ON":"OFF");
             draw_box(&r,b,2,(mask&(1u<<i))?RGB565(25,110,75):COL_BTN); }
-        text(12,282,1,COL_TEXT,"ENABLE ONLY BANDS WITH SUITABLE ANTENNA AND RF FILTER");
-        const box_t back={12,310,200,40}; draw_box(&back,"BACK",2,COL_BTN); return;
+        text(12,282,1,COL_TEXT,s_wspr_plan_running?"PLAN RUNNING - STOP KEEPS CURRENT BAND":"PLAN STOPPED - SELECT ROUND/TIME PLAN THEN START");
+        const box_t back={12,310,200,40}, start={220,310,200,40}, stop={428,310,200,40};
+        draw_box(&back,"BACK",2,COL_BTN);
+        draw_box(&start,"START",2,s_wspr_plan_running?RGB565(25,110,75):COL_BTN);
+        draw_box(&stop,"STOP",2,s_wspr_plan_running?RGB565(145,40,45):COL_BTN); return;
     }
     if (s_menu == 14) {
         rect(0,0,LW,LH,COL_BG); char b[100];
@@ -4098,7 +4103,7 @@ static bool menu_touch(int x, int y)
         if(y>=310 && y<350 && x>=220 && x<420) {
             if(s_ft8_rx_running) { ft8_rx_off(); s_label="MANUAL"; return true; }
             if(!s_ft8_rx_plan || !s_ft8_rx_mask || si5351_relay_is_tx()) return true;
-            bandplan_select(BP_OFF); s_wspr_hop=0; s_wspr_hop_slot=-1; wspr_hop_save();
+            bandplan_select(BP_OFF); wspr_plan_off();
             s_wspr_auto=false; s_auto=false; s_cq_active=false; s_qso_has_selected=false;
             ft8_set_qso_focus(NULL,0); if(si5351_tone_test_running()) si5351_tone_test_stop();
             s_ft8_rx_cursor=-1; s_ft8_rx_next=-1; s_ft8_rx_running=true;
@@ -4120,10 +4125,20 @@ static bool menu_touch(int x, int y)
         s_ft8_rx_next=-1; ft8_rx_save(); return true;
     }
     if(s_menu==15) {
-        if(y>=310 && x<212) { s_menu=14; return true; }
+        if(y>=310 && y<350) {
+            if(x>=12 && x<212) { s_menu=14; return true; }
+            if(x>=428 && x<628) { wspr_plan_off(); return true; }
+            if(x>=220 && x<420) {
+                if(s_wspr_plan_running || !s_wspr_hop || !s_wspr_mask || s_mode!=DSP_MODE_WSPR || si5351_tone_test_running() || si5351_relay_is_tx()) return true;
+                ft8_rx_off(); bandplan_select(BP_OFF);
+                s_wspr_cursor=-1; s_wspr_hop_slot=-1; s_wspr_plan_running=true;
+                wspr_hop_save(); s_menu=0; return true;
+            }
+            return true;
+        }
         if(si5351_tone_test_running()) return true;
         if(y>=35 && y<71) {
-            if(x<212) { s_wspr_hop=(s_wspr_hop+1)%3; if(s_wspr_hop) { ft8_rx_off(); bandplan_select(BP_OFF); } }
+            if(x<212) { s_wspr_hop=(s_wspr_hop+1)%3; if(!s_wspr_hop) wspr_plan_off(); }
             else if(x<420) s_wspr_each_slot=!s_wspr_each_slot;
             else s_wspr_edit=(s_wspr_edit+1)%6;
         } else if(y>=85 && y<277 && x>=12) {
@@ -4159,9 +4174,7 @@ static bool menu_touch(int x, int y)
                 int action = s_plan_menu_actions[i];
                 if (action >= 0) {
                     ft8_rx_off();
-                    if (action != BP_OFF && s_wspr_hop) {
-                        s_wspr_hop=0; s_wspr_hop_slot=-1; wspr_hop_save();
-                    }
+                    if (action != BP_OFF) wspr_plan_off();
                     bandplan_select(action); menu_close();
                 }
                 else if (action == -1) s_menu = 2;
@@ -4790,7 +4803,7 @@ static void ui_task(void *arg)
         if (qso_history_rx_tick()) dirty = true;
         if (rs_scan_tick()) dirty = true;
         /* Do not let an active FT8/WSPR schedule override manual HORUS reception. */
-        if (!s_ft8_rx_running && !(s_mode==DSP_MODE_WSPR && s_wspr_hop) && !si5351_wspr_running() && !lora_aprs_enabled() && s_mode != DSP_MODE_HORUS && s_mode != DSP_MODE_APRS && s_rs_scan == RS_SCAN_OFF && bandplan_tick()) dirty = true;
+        if (!s_ft8_rx_running && !(s_mode==DSP_MODE_WSPR && s_wspr_plan_running) && !si5351_wspr_running() && !lora_aprs_enabled() && s_mode != DSP_MODE_HORUS && s_mode != DSP_MODE_APRS && s_rs_scan == RS_SCAN_OFF && bandplan_tick()) dirty = true;
         if(s_ft8_rx_running && s_ft8_rx_next<0 && s_mode!=DSP_MODE_FT8 && !lora_aprs_enabled() && !si5351_tone_test_running()) {
             set_mode(DSP_MODE_FT8); set_rate(288000); set_step_hz(100); dirty=true;
         }
@@ -4910,10 +4923,8 @@ void ui_start(void)
     bandplan_init();
     wspr_hop_load();
     ft8_rx_load();
-    if(bandplan_active()!=BP_OFF || s_wspr_hop) ft8_rx_off();
-    if (bandplan_active()!=BP_OFF && s_wspr_hop) {
-        s_wspr_hop=0; s_wspr_hop_slot=-1; wspr_hop_save();
-    }
+    wspr_plan_off();
+    ft8_rx_off();
     bandplan_set_apply_cb(plan_apply);
 
     xTaskCreatePinnedToCore(ui_task, "ui", 8192, NULL, 6, NULL, 0);
