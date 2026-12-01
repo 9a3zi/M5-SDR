@@ -142,6 +142,12 @@ static inline int parity32(uint32_t x) { return __builtin_parity(x); }
 static float *s_ring;
 static volatile uint32_t s_head, s_tail;
 static volatile int s_reset_req;
+/* UTC slot whose final scan has returned, including reporter enqueue. */
+static int32_t s_final_slot = -1;
+bool wspr_rx_slot_done(int64_t slot)
+{
+    return !s_reset_req && __atomic_load_n(&s_final_slot, __ATOMIC_ACQUIRE) == slot;
+}
 static volatile uint32_t s_drops; /* audio samples lost because the consumer was too slow */
 static float s_acc4;
 static int s_n4;
@@ -180,6 +186,7 @@ void wspr_reset(void)
     s_pw = 0;
     s_norm_n = 0;
     s_reset_req = 1;
+    __atomic_store_n(&s_final_slot, -1, __ATOMIC_RELEASE);
 }
 
 /* ---- spectrogram ------------------------------------------------------------------ */
@@ -745,6 +752,24 @@ static void consume_hop(const float *hop)
     s_samples += HOP;
     if (s_samples >= WIN) {
         make_frame();
+#ifdef ESP_PLATFORM
+        /* Force a final scan after the last expected symbol, including late DT.
+         * Publish completion only after all candidates and spot enqueues return. */
+        if (!s_in_scan && !s_reset_req && s_st_state != 1 && wifi_net_time_ok()) {
+            struct timeval tv;
+            gettimeofday(&tv, NULL);
+            uint32_t pending = __atomic_load_n(&s_head, __ATOMIC_ACQUIRE) - s_tail;
+            double epoch = tv.tv_sec + tv.tv_usec / 1e6 - (double)pending / SR;
+            int32_t slot = (int32_t)floor((epoch - 117.0) / 120.0);
+            double elapsed = epoch - (double)slot * 120.0;
+            if (elapsed < 125.0 && !wspr_rx_slot_done(slot)) {
+                scan();
+                s_next_scan_frame = s_frames + SCAN_EVERY;
+                if (!s_reset_req) __atomic_store_n(&s_final_slot, slot, __ATOMIC_RELEASE);
+                return;
+            }
+        }
+#endif
         if (!s_in_scan && s_frames >= s_next_scan_frame) {
             s_next_scan_frame = s_frames + SCAN_EVERY;
 #ifdef ESP_PLATFORM

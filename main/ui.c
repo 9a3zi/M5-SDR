@@ -661,7 +661,7 @@ static bool wspr_hop_prepare(int64_t slot) {
     /* RX dwell applies only to receive-only EVERY SLOT. A UTC mask change
        that excludes the current band overrides the dwell immediately. */
     if(!s_wspr_auto && s_wspr_each_slot && s_wspr_rx_first>=0 &&
-       slot>=s_wspr_rx_first && slot-s_wspr_rx_first<s_wspr_rx_periods &&
+       slot-s_wspr_rx_first<s_wspr_rx_periods &&
        s_wspr_cursor>=0 && s_wspr_cursor<n && (mask&(1u<<s_wspr_cursor)) &&
        s_center==f[s_wspr_cursor]) { s_wspr_hop_slot=slot; return true; }
     for(int k=1;k<=n;k++) { int i=(s_wspr_cursor+k)%n;
@@ -685,7 +685,20 @@ static bool wspr_tx_start_ui(void)
 static bool wspr_tx_tick(void)
 {
     if((!s_wspr_auto && !(s_wspr_plan_running && s_wspr_hop && s_wspr_each_slot)) || !bandplan_time_ok() || s_mode!=DSP_MODE_WSPR || si5351_tone_test_running()) return false;
-    int64_t now=time(NULL); if(now<1760000000LL || now%120<110 || now%120>117) return false;
+    int64_t now=time(NULL); if(now<1760000000LL) return false;
+    /* Receive-only hopping: never reset the decoder before its final scan
+       has completed and the old-band spots have been queued. */
+    if(!s_wspr_auto && s_wspr_plan_running && s_wspr_hop && s_wspr_each_slot) {
+        int64_t slot=(now+3)/120;
+        if(slot==s_wspr_last_slot || !wspr_rx_slot_done(slot-1)) return false;
+        uint32_t old=s_center;
+        if(!wspr_hop_prepare(slot)) return false;
+        s_wspr_last_slot=slot;
+        /* A late retune may miss the start of this slot; count full slots only. */
+        if(old!=s_center && time(NULL)>=slot*120+1) s_wspr_rx_first=slot+1;
+        return true;
+    }
+    if(now%120<110 || now%120>117) return false;
     int64_t slot=now/120+1; if(slot==s_wspr_last_slot) return false;
     s_wspr_last_slot=slot;
     bool tx=s_wspr_auto && (slot*(int64_t)s_wspr_pct)%100 < s_wspr_pct;

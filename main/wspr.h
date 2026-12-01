@@ -61,6 +61,8 @@ void wspr_start(void);
 
 /* Forget everything (call when entering WSPR mode). */
 void wspr_reset(void);
+/* True after the final scan and spot enqueue for this UTC 120 s slot. */
+bool wspr_rx_slot_done(int64_t slot);
 
 /* One 48 kHz audio sample (any scale; normalised internally). */
 void wspr_feed(float y);
