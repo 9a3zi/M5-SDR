@@ -626,16 +626,19 @@ static void ft8_rx_load(void) {
 static void ft8_rx_off(void) { s_ft8_rx_running=false; s_ft8_rx_next=-1; }
 static int s_wspr_hop=0; /* fixed, round, UTC time plan */
 static bool s_wspr_each_slot=false;
+static int s_wspr_rx_periods=1;
+static int64_t s_wspr_rx_first=-1;
 static bool s_wspr_plan_running=false; /* explicit START; not restored at boot */
 static uint32_t s_wspr_mask=0;
 static uint32_t s_wspr_hours[5]={11,58,992,120,11};
 static int s_wspr_edit=0, s_wspr_cursor=-1;
 static int64_t s_wspr_hop_slot=-1;
-static void wspr_plan_off(void) { s_wspr_plan_running=false; s_wspr_hop_slot=-1; }
+static void wspr_plan_off(void) { s_wspr_plan_running=false; s_wspr_hop_slot=-1; s_wspr_rx_first=-1; }
 static const char *wspr_hop_name(void) { return s_wspr_hop==0?"FIXED":s_wspr_hop==1?"ROUND":"TIME PLAN"; }
 static void wspr_hop_save(void) {
     nvs_handle_t h; if(nvs_open("ui",NVS_READWRITE,&h)!=ESP_OK) return;
     nvs_set_u32(h,"wsmask",s_wspr_mask); nvs_set_u8(h,"wshop",s_wspr_hop);
+    nvs_set_u8(h,"wsrxperiod",s_wspr_rx_periods);
     nvs_set_u8(h,"wseach",s_wspr_each_slot); nvs_set_blob(h,"wshours",s_wspr_hours,sizeof s_wspr_hours);
     nvs_commit(h); nvs_close(h);
 }
@@ -645,6 +648,7 @@ static void wspr_hop_load(void) {
     nvs_get_u32(h,"wsmask",&s_wspr_mask);
     if(nvs_get_u8(h,"wshop",&v)==ESP_OK && v<3) s_wspr_hop=v;
     if(nvs_get_u8(h,"wseach",&v)==ESP_OK) s_wspr_each_slot=v!=0;
+    if(nvs_get_u8(h,"wsrxperiod",&v)==ESP_OK && v>=1 && v<=16) s_wspr_rx_periods=v;
     nvs_get_blob(h,"wshours",s_wspr_hours,&len); nvs_close(h);
 }
 static bool wspr_hop_prepare(int64_t slot) {
@@ -654,10 +658,16 @@ static bool wspr_hop_prepare(int64_t slot) {
     if(s_wspr_hop==2) { time_t t=(time_t)(slot*120); struct tm tm; gmtime_r(&t,&tm);
         int h=tm.tm_hour; mask &= s_wspr_hours[h<6?0:h<9?1:h<16?2:h<20?3:4]; }
     int n; const uint32_t *f=bandplan_wspr_freqs(&n);
+    /* RX dwell applies only to receive-only EVERY SLOT. A UTC mask change
+       that excludes the current band overrides the dwell immediately. */
+    if(!s_wspr_auto && s_wspr_each_slot && s_wspr_rx_first>=0 &&
+       slot>=s_wspr_rx_first && slot-s_wspr_rx_first<s_wspr_rx_periods &&
+       s_wspr_cursor>=0 && s_wspr_cursor<n && (mask&(1u<<s_wspr_cursor)) &&
+       s_center==f[s_wspr_cursor]) { s_wspr_hop_slot=slot; return true; }
     for(int k=1;k<=n;k++) { int i=(s_wspr_cursor+k)%n;
         if(!(mask & (1u<<i))) continue;
         if(s_center!=f[i] && !retune(f[i])) return false;
-        s_wspr_cursor=i; s_wspr_hop_slot=slot; return true;
+        s_wspr_cursor=i; s_wspr_hop_slot=slot; s_wspr_rx_first=slot; return true;
     }
     snprintf(s_wspr_status,sizeof s_wspr_status,"NO ENABLED BAND"); return false;
 }
@@ -4048,7 +4058,10 @@ static void draw_menu(void)
         for(int i=0;i<n;i++) { box_t r={12+(i%3)*208,85+(i/3)*48,200,42}; char nm[8];
             snprintf(b,sizeof b,"%s %s",bandplan_band_name(f[i],nm,sizeof nm),(mask&(1u<<i))?"ON":"OFF");
             draw_box(&r,b,2,(mask&(1u<<i))?RGB565(25,110,75):COL_BTN); }
-        text(12,282,1,COL_TEXT,s_wspr_plan_running?"PLAN RUNNING - STOP KEEPS CURRENT BAND":"PLAN STOPPED - SELECT ROUND/TIME PLAN THEN START");
+        text(12,278,1,COL_TEXT,s_wspr_plan_running?"PLAN RUNNING":"PLAN STOPPED");
+        text(12,291,1,COL_TEXT,"RX PERIODS: AUTO TX OFF + EVERY SLOT");
+        const box_t periods={428,275,200,30};
+        snprintf(b,sizeof b,"RX PERIODS %d",s_wspr_rx_periods); draw_box(&periods,b,2,COL_BTN);
         const box_t back={12,310,200,40}, start={220,310,200,40}, stop={428,310,200,40};
         draw_box(&back,"BACK",2,COL_BTN);
         draw_box(&start,"START",2,s_wspr_plan_running?RGB565(25,110,75):COL_BTN);
@@ -4131,12 +4144,16 @@ static bool menu_touch(int x, int y)
             if(x>=220 && x<420) {
                 if(s_wspr_plan_running || !s_wspr_hop || !s_wspr_mask || s_mode!=DSP_MODE_WSPR || si5351_tone_test_running() || si5351_relay_is_tx()) return true;
                 ft8_rx_off(); bandplan_select(BP_OFF);
-                s_wspr_cursor=-1; s_wspr_hop_slot=-1; s_wspr_plan_running=true;
+                s_wspr_cursor=-1; s_wspr_hop_slot=-1; s_wspr_rx_first=-1; s_wspr_plan_running=true;
                 wspr_hop_save(); s_menu=0; return true;
             }
             return true;
         }
         if(si5351_tone_test_running()) return true;
+        if(y>=275 && y<305 && x>=428 && x<628) {
+            s_wspr_rx_periods=s_wspr_rx_periods>=16?1:s_wspr_rx_periods+1;
+            s_wspr_rx_first=-1; s_wspr_hop_slot=-1; wspr_hop_save(); return true;
+        }
         if(y>=35 && y<71) {
             if(x<212) { s_wspr_hop=(s_wspr_hop+1)%3; if(!s_wspr_hop) wspr_plan_off(); }
             else if(x<420) s_wspr_each_slot=!s_wspr_each_slot;
@@ -4145,7 +4162,7 @@ static bool menu_touch(int x, int y)
             int i=((y-85)/48)*3+(x-12)/208;
             if(i<11) { uint32_t *m=s_wspr_edit?&s_wspr_hours[s_wspr_edit-1]:&s_wspr_mask; *m^=1u<<i; }
         }
-        s_wspr_hop_slot=-1; wspr_hop_save(); return true;
+        s_wspr_hop_slot=-1; s_wspr_rx_first=-1; wspr_hop_save(); return true;
     }
     if(s_menu==14) {
         if(y>=150 && y<192) {
