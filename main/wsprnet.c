@@ -59,7 +59,7 @@ void wsprnet_spot(const char *msg,uint32_t dial,float audio,int snr,float dt,int
     struct tm t; if(!gmtime_r(&slot,&t)) return;
     char date[8],hhmm[8]; strftime(date,sizeof date,"%y%m%d",&t); strftime(hhmm,sizeof hhmm,"%H%M",&t);
     report_t r={.slot=slot};
-    int k=snprintf(r.url,sizeof r.url,WSPRNET_URL "function=wspr&rcall=%s&rgrid=%s&rqrg=%.6f&date=%s&time=%s&sig=%d&dt=%.1f&tqrg=%.6f&tcall=%s&tgrid=%s&dbm=%d&drift=%d&version=M5-SDR v2.1",rc,st.grid,(dial+1500.0)/1e6,date,hhmm,snr,(double)dt,(dial+(double)audio+2.197265625)/1e6,tc,grid,power,drift);
+    int k=snprintf(r.url,sizeof r.url,WSPRNET_URL "function=wspr&rcall=%s&rgrid=%s&rqrg=%.6f&date=%s&time=%s&sig=%d&dt=%.1f&tqrg=%.6f&tcall=%s&tgrid=%s&dbm=%d&drift=%d&version=M5-SDR",rc,st.grid,(dial+1500.0)/1e6,date,hhmm,snr,(double)dt,(dial+(double)audio+2.197265625)/1e6,tc,grid,power,drift);
     if(k<0 || k>=(int)sizeof r.url) return;
     if(xQueueSend(queue,&r,0)!=pdTRUE) { __atomic_add_fetch(&dropped,1,__ATOMIC_RELAXED); (void)0; } else (void)0;
 }
